@@ -1,0 +1,148 @@
+---
+# =============================================================================
+# site.yml - PostgreSQL primary + standby with pgBackRest (backup from standby)
+#            Target OS: RHEL 9 (and clones: Rocky, Alma, Oracle Linux 9)
+#
+# Order matters. The plays run top to bottom:
+#   0 pre-flight checks
+#   1 install packages on both nodes
+#   2 build the PRIMARY       (initdb, config, roles, replication slot)
+#   2b build STANDALONE servers (same build, no replication) - group pg_standalone
+#   3 build the STANDBY       (pg_basebackup from the primary, streaming replication)
+#   4 pgBackRest config + SSH trust between the nodes
+#   5 stanza create, check, first full backup, cron schedule
+#     (on the standby = backup host; standalone servers are backed up from there too)
+#   6 verification report
+#
+# Run it:     ansible-playbook site.yml
+# One stage:  ansible-playbook site.yml --tags primary
+# Dry run:    ansible-playbook site.yml --check --diff   (limited: later stages
+#             depend on earlier ones having really run)
+# Tags:       preflight install primary standalone standby pgbackrest stanza verify
+# =============================================================================
+
+# ---------------------------------------------------------------- 0
+- name: "0. Pre-flight checks"
+  hosts: postgres
+  gather_facts: true
+  become: false
+  tags: [always, preflight]
+  tasks:
+    - name: Verify OS, inventory layout and that the vault variables are loaded
+      ansible.builtin.assert:
+        that:
+          - ansible_facts['os_family'] == 'RedHat'
+          - ansible_facts['distribution_major_version'] == '9'
+          - groups['pg_primary'] | length == 1
+          - groups['pg_standby'] | length >= 1
+          - pgbackrest_backup_host in groups['pg_standby']
+          - (groups.get('pg_standalone', []) | intersect(groups['pg_primary'] + groups['pg_standby'])) | length == 0
+          - vault_postgres_superuser_password is defined
+          - vault_replication_password is defined
+          - vault_monitoring_password is defined
+          - vault_pgbackrest_cipher_pass is defined
+        fail_msg: >-
+          Pre-flight failed. Needs RHEL 9, one host in pg_primary, at least one in
+          pg_standby, the backup host inside pg_standby, no host that is both
+          standalone and part of the cluster, and vault.yml loaded
+          (use --ask-vault-pass or --vault-password-file).
+        success_msg: "Pre-flight OK"
+
+    # Each stanza is a separate backup set in the shared repository, so names must differ.
+    - name: Every pgBackRest stanza name must be unique
+      ansible.builtin.assert:
+        that: (all_stanzas | unique | length) == (all_stanzas | length)
+        fail_msg: "Duplicate pgBackRest stanza names: {{ all_stanzas }}"
+      vars:
+        all_stanzas: >-
+          {{ [hostvars[groups['pg_primary'][0]]['pgbackrest_stanza']]
+             + (groups.get('pg_standalone', []) | map('extract', hostvars, 'pgbackrest_stanza') | list) }}
+      run_once: true
+
+# ---------------------------------------------------------------- 1
+- name: "1. Install PostgreSQL and pgBackRest on all nodes"
+  hosts: postgres
+  become: true
+  tags: [install]
+  tasks:
+    - name: Run role tasks postgresql/install
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: install
+
+# ---------------------------------------------------------------- 2
+- name: "2. Build the primary"
+  hosts: pg_primary
+  become: true
+  tags: [primary]
+  tasks:
+    - name: Run role tasks postgresql/primary
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: primary
+
+# ---------------------------------------------------------------- 2b
+# Standalone servers have no standby. They are built like a primary (without
+# the replication role and slot) and are backed up from the backup host.
+# If the group is empty or missing, Ansible skips this play.
+- name: "2b. Build standalone servers"
+  hosts: pg_standalone
+  become: true
+  tags: [standalone]
+  tasks:
+    - name: Run role tasks postgresql/standalone
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: standalone
+
+# ---------------------------------------------------------------- 3
+# Never re-run this play against a standby that has been promoted: it would
+# put a standby.signal on the new primary only if pg_basebackup ran, which it
+# will not (PG_VERSION exists) - but fix the inventory first anyway (README).
+- name: "3. Build the standby"
+  hosts: pg_standby
+  become: true
+  tags: [standby]
+  tasks:
+    - name: Run role tasks postgresql/standby
+      ansible.builtin.import_role:
+        name: postgresql
+        tasks_from: standby
+
+# ---------------------------------------------------------------- 4
+- name: "4. pgBackRest configuration and SSH trust"
+  hosts: postgres
+  become: true
+  tags: [pgbackrest]
+  tasks:
+    - name: Run role tasks pgbackrest/configure
+      ansible.builtin.import_role:
+        name: pgbackrest
+        tasks_from: configure
+
+# ---------------------------------------------------------------- 5
+# Runs on the backup host (cluster stanza + standalone stanzas when the repo is posix)
+# and, only for an S3 repository, on each standalone server for its own stanza.
+- name: "5. Stanza, check, first backup and schedule"
+  hosts: pg_standby:pg_standalone
+  become: true
+  tags: [stanza]
+  tasks:
+    - name: Run role tasks pgbackrest/stanza
+      ansible.builtin.import_role:
+        name: pgbackrest
+        tasks_from: stanza
+      when: >-
+        inventory_hostname == pgbackrest_backup_host
+        or (inventory_hostname in groups.get('pg_standalone', []) and pgbackrest_repo_type == 's3')
+
+# ---------------------------------------------------------------- 6
+- name: "6. Verification report"
+  hosts: postgres
+  become: true
+  tags: [verify]
+  tasks:
+    - name: Run role tasks pgbackrest/verify
+      ansible.builtin.import_role:
+        name: pgbackrest
+        tasks_from: verify

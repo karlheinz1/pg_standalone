@@ -1,0 +1,175 @@
+---
+# =============================================================================
+# group_vars/postgres/vars.yml  -  all non-secret settings (safe to commit)
+# Secrets live in vault.yml (vault_* variables) and are referenced below.
+# =============================================================================
+
+# ----------------------------------------------------------------------------
+# PostgreSQL installation (RHEL 9, PGDG packages)
+# ----------------------------------------------------------------------------
+pg_version: 16
+pg_port: 5432
+pg_os_user: postgres
+pg_os_group: postgres
+pg_home: /var/lib/pgsql
+pg_default_data_dir: "{{ pg_home }}/{{ pg_version }}/data"
+# Changing the data dir needs an SELinux file context too (see README).
+pg_data_dir: "{{ pg_default_data_dir }}"
+pg_bin_dir: "/usr/pgsql-{{ pg_version }}/bin"
+pg_service: "postgresql-{{ pg_version }}"
+pg_socket_dir: /var/run/postgresql
+pg_locale: en_US.UTF-8
+
+pg_use_pgdg_repo: true          # false = packages come from your own mirror/satellite
+pg_pgdg_repo_rpm: "https://download.postgresql.org/pub/repos/yum/reporpms/EL-9-{{ ansible_facts['architecture'] }}/pgdg-redhat-repo-latest.noarch.rpm"
+pg_manage_firewall: true        # open the postgresql service in firewalld
+pg_update_passwords: false      # true = re-apply role passwords (use after rotating vault.yml)
+pg_ssl_selfsigned: true         # create a self-signed server cert (replace with a CA cert in production)
+
+# ----------------------------------------------------------------------------
+# Topology (derived from the inventory - normally no need to change)
+# ----------------------------------------------------------------------------
+pg_cluster_cidr: "10.0.0.0/24"  # subnet containing the primary and the standby  <-- ADJUST
+pg_primary_host: "{{ groups['pg_primary'][0] }}"
+pg_primary_addr: "{{ hostvars[pg_primary_host]['ansible_host'] | default(pg_primary_host) }}"
+
+# Physical replication slot per standby (slot names: lowercase, digits, underscore)
+pg_replication_slot_prefix: "standby_"
+pg_slot_name: "{{ (pg_replication_slot_prefix ~ (inventory_hostname | lower | regex_replace('[^a-z0-9_]', '_')))[:60] }}"
+
+# ----------------------------------------------------------------------------
+# Database roles  (passwords come from the vault)
+# ----------------------------------------------------------------------------
+postgres_superuser: postgres
+postgres_superuser_password: "{{ vault_postgres_superuser_password }}"
+
+replication_user: replicator
+replication_password: "{{ vault_replication_password }}"
+
+monitoring_user: monitor
+monitoring_password: "{{ vault_monitoring_password }}"
+
+# ----------------------------------------------------------------------------
+# postgresql.conf  -> written to conf.d/10-ansible.conf on BOTH nodes
+# (all values are quoted by the template, so "on"/numbers/strings all work)
+# ----------------------------------------------------------------------------
+pg_conf_params:
+  # --- connections / security ---
+  listen_addresses: "*"
+  port: "{{ pg_port }}"
+  max_connections: 200
+  password_encryption: scram-sha-256
+  ssl: "on"
+  ssl_cert_file: "{{ pg_data_dir }}/server.crt"
+  ssl_key_file: "{{ pg_data_dir }}/server.key"
+  # --- memory (tune to the VM; ~25% of RAM is a common start) ---
+  shared_buffers: "1GB"
+  # --- replication ---
+  wal_level: replica
+  max_wal_senders: 10
+  max_replication_slots: 10
+  wal_keep_size: "1GB"
+  max_slot_wal_keep_size: "20GB"   # a dead standby can never fill pg_wal beyond this
+  hot_standby: "on"
+  hot_standby_feedback: "on"       # fewer query conflicts on the standby (can bloat the primary)
+  wal_compression: "on"
+  # --- WAL archiving through pgBackRest (only the PRIMARY archives) ---
+  archive_mode: "on"
+  archive_command: "pgbackrest --stanza={{ pgbackrest_stanza }} archive-push %p"
+  archive_timeout: 300
+  # --- logging (relative to the data dir, so no extra SELinux labelling needed) ---
+  logging_collector: "on"
+  log_directory: "log"
+  log_filename: "postgresql-%a.log"
+  log_truncate_on_rotation: "on"
+  log_rotation_age: "1d"
+  log_connections: "on"
+  log_disconnections: "on"
+  log_checkpoints: "on"
+  log_lock_waits: "on"
+  log_line_prefix: "%m [%p] %q%u@%d "
+
+# Extra parameters for the STANDBY only. primary_conninfo / primary_slot_name
+# are added by the template.
+pg_standby_conf_params:
+  restore_command: "pgbackrest --stanza={{ pgbackrest_stanza }} archive-get %f %p"
+
+# ----------------------------------------------------------------------------
+# pg_hba.conf  (the template adds local peer + loopback scram rules first)
+# ----------------------------------------------------------------------------
+# Rules every server gets
+pg_hba_rules:
+  - { type: hostssl, database: all, user: "{{ monitoring_user }}", address: "{{ pg_cluster_cidr }}", method: scram-sha-256 }
+# Rules only for the primary/standby pair (NOT for standalone servers)
+pg_hba_replication_rules:
+  - { type: hostssl, database: replication, user: "{{ replication_user }}", address: "{{ pg_cluster_cidr }}", method: scram-sha-256 }
+# Application access goes here (or per host in host_vars), e.g.
+#   - { type: hostssl, database: appdb, user: appuser, address: "10.0.1.0/24", method: scram-sha-256 }
+pg_hba_extra_rules: []
+
+# =============================================================================
+# pgBackRest  (backup FROM THE STANDBY)
+# =============================================================================
+pgbackrest_stanza: main
+pgbackrest_conf_dir: /etc/pgbackrest
+pgbackrest_conf_path: "{{ pgbackrest_conf_dir }}/pgbackrest.conf"
+pgbackrest_log_path: /var/log/pgbackrest
+pgbackrest_spool_path: /var/spool/pgbackrest
+
+# The "backup host" runs all backups (cron) and, for a posix repository, holds
+# the repository. It MUST be the standby. The primary pushes WAL to it over SSH.
+pgbackrest_backup_host: "{{ groups['pg_standby'][0] }}"
+pgbackrest_backup_host_addr: "{{ hostvars[pgbackrest_backup_host]['ansible_host'] | default(pgbackrest_backup_host) }}"
+
+# strict "y" = ONLY back up from a standby (fails if none is available)
+# "prefer"   = back up from the standby, fall back to the primary (pgBackRest >= 2.46)
+pgbackrest_backup_standby: "y"
+
+# ---- Repository -------------------------------------------------------------
+pgbackrest_repo_type: posix                  # posix | s3
+pgbackrest_repo_path: /pgbackup/pgbackrest   # posix: mount with enough space on the backup host
+# S3 (only if pgbackrest_repo_type: s3). Both nodes then talk to the bucket directly.
+pgbackrest_s3_bucket: ""
+pgbackrest_s3_endpoint: ""
+pgbackrest_s3_region: ""
+pgbackrest_s3_path: /pgbackrest
+pgbackrest_s3_uri_style: host                # host | path
+pgbackrest_s3_key: "{{ vault_pgbackrest_s3_key }}"
+pgbackrest_s3_key_secret: "{{ vault_pgbackrest_s3_key_secret }}"
+
+# ---- Encryption & compression -----------------------------------------------
+# The cipher pass cannot be changed on an existing repo. Keep a copy safe!
+pgbackrest_cipher_type: aes-256-cbc
+pgbackrest_cipher_pass: "{{ vault_pgbackrest_cipher_pass }}"
+pgbackrest_compress_type: zst                # zst | lz4 | gz | bz2 | none
+pgbackrest_compress_level: 3
+
+# ---- Retention --------------------------------------------------------------
+pgbackrest_retention_full: 2                 # keep 2 full backups
+pgbackrest_retention_diff: 6                 # keep 6 differential backups
+pgbackrest_retention_archive: 2              # keep WAL for the last 2 full backups
+
+# ---- Behaviour --------------------------------------------------------------
+pgbackrest_process_max: 4                    # parallel workers (<= CPU cores)
+pgbackrest_start_fast: true                  # immediate checkpoint at backup start
+pgbackrest_archive_async: true
+pgbackrest_archive_push_queue_max: "4GB"     # drop queued WAL rather than fill the disk
+pgbackrest_log_level_console: info
+pgbackrest_log_level_file: detail
+
+# ---- Schedule (cron of the postgres user on the backup host) ----------------
+pgbackrest_schedule:
+  full: { weekday: "0",   hour: "01", minute: "00" }   # Sunday
+  diff: { weekday: "1-6", hour: "01", minute: "00" }   # Monday - Saturday
+# Standalone servers (group pg_standalone) are backed up into the SAME repository, one
+# stanza per server. Their full/diff times are shifted by this many minutes per server
+# so the backups do not all start at once (keep the total inside the same day).
+pgbackrest_stagger_minutes: 30
+pgbackrest_initial_backup: true              # take a first full backup during the playbook run
+pgbackrest_initial_backup_timeout: 14400     # seconds to wait for it
+
+# ---- SELinux ----------------------------------------------------------------
+# archive-push runs "ssh" from inside the PostgreSQL process. If SELinux blocks it
+# (see README, troubleshooting) set this true to make ONLY postgresql_t permissive,
+# or better: build a proper policy with audit2allow.
+pg_selinux_postgresql_permissive: false

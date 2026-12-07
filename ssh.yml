@@ -1,0 +1,72 @@
+---
+# =============================================================================
+# pgbackrest/ssh.yml - passwordless SSH for the OS user "postgres", both ways.
+#   primary  -> backup host : archive-push (WAL) into the repository
+#   backup host -> primary  : backup from standby needs start/stop-backup there
+# Keys are generated on each node and never leave the cluster; only the PUBLIC
+# keys are exchanged through Ansible facts.
+# Who trusts whom (least privilege - standalone servers never get access to each other):
+#   backup host       <-> primary, and <-> every standalone server (posix repository)
+#   primary/standalone <-> backup host only
+#   S3 repository      : only backup host <-> primary (standalone servers need no SSH)
+# NOTE: tasks of one play run on all hosts before the next task starts, so every
+# node has published its key before the authorisation task reads it.
+# =============================================================================
+
+- name: Generate an ed25519 key pair for the postgres user
+  ansible.builtin.user:
+    name: "{{ pg_os_user }}"
+    generate_ssh_key: true
+    ssh_key_type: ed25519
+    ssh_key_file: .ssh/id_ed25519
+    ssh_key_comment: "pgbackrest@{{ inventory_hostname }}"
+  register: pg_ssh_key
+
+- name: Publish this node's public key and work out which peers it must trust
+  ansible.builtin.set_fact:
+    pg_ssh_pubkey: "{{ pg_ssh_key.ssh_public_key }}"
+    pg_ssh_peers: >-
+      {{ (groups['pg_primary'] + (groups.get('pg_standalone', []) if pgbackrest_repo_type == 'posix' else []))
+         if inventory_hostname == pgbackrest_backup_host
+         else ([pgbackrest_backup_host] if (pgbackrest_repo_type == 'posix' or inventory_hostname in groups['pg_primary']) else []) }}
+
+- name: Authorise the other node's key for the postgres user
+  ansible.posix.authorized_key:
+    user: "{{ pg_os_user }}"
+    key: "{{ hostvars[item]['pg_ssh_pubkey'] }}"
+    comment: "pgbackrest@{{ item }}"
+  loop: "{{ pg_ssh_peers }}"
+
+- name: Scan the SSH host key of each peer
+  ansible.builtin.command: "ssh-keyscan -t ed25519 {{ hostvars[item]['ansible_host'] | default(item) }}"
+  loop: "{{ pg_ssh_peers }}"
+  register: pg_peer_hostkeys
+  changed_when: false
+
+- name: Trust the peers' host keys (no interactive prompt, no StrictHostKeyChecking=no)
+  ansible.builtin.known_hosts:
+    path: "{{ pg_home }}/.ssh/known_hosts"
+    name: "{{ hostvars[item.item]['ansible_host'] | default(item.item) }}"
+    key: "{{ item.stdout }}"
+    state: present
+  loop: "{{ pg_peer_hostkeys.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+
+- name: Fix ownership of known_hosts
+  ansible.builtin.file:
+    path: "{{ pg_home }}/.ssh/known_hosts"
+    owner: "{{ pg_os_user }}"
+    group: "{{ pg_os_group }}"
+    mode: "0644"
+  when: pg_ssh_peers | length > 0      # no peers (S3 + standalone) = no known_hosts file
+
+# If this fails: check sshd AllowUsers/AllowGroups, the postgres account state,
+# and that the peer's authorized_keys exists. See README, troubleshooting.
+- name: Test passwordless SSH as postgres to each peer
+  ansible.builtin.command: >-
+    ssh -o BatchMode=yes -o ConnectTimeout=10
+    {{ pg_os_user }}@{{ hostvars[item]['ansible_host'] | default(item) }} true
+  become_user: "{{ pg_os_user }}"
+  loop: "{{ pg_ssh_peers }}"
+  changed_when: false

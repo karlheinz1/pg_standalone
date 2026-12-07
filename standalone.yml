@@ -1,0 +1,26 @@
+---
+# =============================================================================
+# postgresql/standalone.yml - runs on STANDALONE servers (no standby)
+# Same build as the primary, but no replication role, no slot, and the
+# pg_hba.conf template leaves out the replication rule for these hosts.
+# Backups are handled by the pgbackrest role (stanza = this host's name).
+# =============================================================================
+
+- name: Build the PostgreSQL server (initdb, config, start, base roles)
+  ansible.builtin.include_tasks: server.yml
+
+- name: Confirm this server is a normal read-write primary
+  community.postgresql.postgresql_query:
+    query: SELECT pg_is_in_recovery() AS in_recovery
+    login_unix_socket: "{{ pg_socket_dir }}"
+    login_user: "{{ postgres_superuser }}"
+    db: postgres
+  become_user: "{{ pg_os_user }}"
+  register: pg_standalone_check
+  changed_when: false
+
+- name: Fail if the standalone server is in recovery
+  ansible.builtin.assert:
+    that: not pg_standalone_check.query_result[0].in_recovery
+    fail_msg: "{{ inventory_hostname }} is in recovery - it is not a standalone server."
+    success_msg: "{{ inventory_hostname }} is running as a standalone read-write server"

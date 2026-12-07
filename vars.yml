@@ -1,0 +1,14 @@
+---
+# group_vars/pg_standalone/vars.yml
+# Applies to every host in the pg_standalone group (child of "postgres", so these
+# values override group_vars/postgres/vars.yml).
+#
+# Each standalone server is its own pgBackRest stanza in the shared repository.
+# Default: the short host name. Stanza names may contain letters, digits, - and _.
+# Cluster stanza "main" is reserved for the primary/standby pair.
+pgbackrest_stanza: "{{ inventory_hostname.split('.')[0] | lower | regex_replace('[^a-z0-9_-]', '-') }}"
+
+# Per-server tuning (shared_buffers, extra pg_hba rules ...) belongs in
+# host_vars/<hostname>.yml, e.g.:
+#   pg_conf_params: "{{ pg_conf_params_default | combine({'shared_buffers': '8GB'}) }}"
+# (define pg_conf_params_default yourself if you want to use that pattern)

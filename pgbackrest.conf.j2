@@ -1,0 +1,92 @@
+# {{ ansible_managed }}
+#
+# pgBackRest configuration for host {{ inventory_hostname }}
+{% set standalone_hosts = groups.get('pg_standalone', []) %}
+# Role of this host: {% if inventory_hostname == pgbackrest_backup_host %}BACKUP HOST (standby): runs backups{{ ', holds the repo' if pgbackrest_repo_type == 'posix' else '' }}
+{% elif inventory_hostname in standalone_hosts %}STANDALONE server (stanza {{ pgbackrest_stanza }}): pushes WAL to the repo{{ ', backed up from the backup host' if pgbackrest_repo_type == 'posix' else ', runs its own backups' }}
+{% else %}DATABASE HOST (primary): pushes WAL to the repo
+{% endif %}
+
+[global]
+{% if pgbackrest_repo_type == 'posix' %}
+{% if inventory_hostname == pgbackrest_backup_host %}
+# Repository lives on this host.
+repo1-path={{ pgbackrest_repo_path }}
+{% else %}
+# Repository lives on the backup host; archive-push reaches it over SSH.
+repo1-host={{ pgbackrest_backup_host_addr }}
+repo1-host-user={{ pg_os_user }}
+{% endif %}
+{% elif pgbackrest_repo_type == 's3' %}
+repo1-type=s3
+repo1-path={{ pgbackrest_s3_path }}
+repo1-s3-bucket={{ pgbackrest_s3_bucket }}
+repo1-s3-endpoint={{ pgbackrest_s3_endpoint }}
+repo1-s3-region={{ pgbackrest_s3_region }}
+repo1-s3-uri-style={{ pgbackrest_s3_uri_style }}
+repo1-s3-key={{ pgbackrest_s3_key }}
+repo1-s3-key-secret={{ pgbackrest_s3_key_secret }}
+{% endif %}
+
+# Retention: full backups, differentials, and how long WAL is kept
+repo1-retention-full-type=count
+repo1-retention-full={{ pgbackrest_retention_full }}
+repo1-retention-diff={{ pgbackrest_retention_diff }}
+repo1-retention-archive={{ pgbackrest_retention_archive }}
+
+# Repository encryption (key is in the vault; it cannot be changed later)
+repo1-cipher-type={{ pgbackrest_cipher_type }}
+repo1-cipher-pass={{ pgbackrest_cipher_pass }}
+
+compress-type={{ pgbackrest_compress_type }}
+compress-level={{ pgbackrest_compress_level }}
+
+process-max={{ pgbackrest_process_max }}
+start-fast={{ 'y' if pgbackrest_start_fast | bool else 'n' }}
+
+# Asynchronous WAL push: the database does not stall on a slow repo
+archive-async={{ 'y' if pgbackrest_archive_async | bool else 'n' }}
+spool-path={{ pgbackrest_spool_path }}
+archive-push-queue-max={{ pgbackrest_archive_push_queue_max }}
+
+log-path={{ pgbackrest_log_path }}
+log-level-console={{ pgbackrest_log_level_console }}
+log-level-file={{ pgbackrest_log_level_file }}
+{% if inventory_hostname == pgbackrest_backup_host %}
+
+# Take the cluster's backups from the standby. Data files are read from the
+# standby; only start/stop-backup and the WAL switch involve the primary.
+# (Standalone stanzas below override this with backup-standby=n.)
+backup-standby={{ pgbackrest_backup_standby }}
+{% endif %}
+
+[{{ pgbackrest_stanza }}]
+{% if inventory_hostname == pgbackrest_backup_host %}
+# pg1 = this standby (local)
+pg1-path={{ pg_data_dir }}
+pg1-port={{ pg_port }}
+pg1-socket-path={{ pg_socket_dir }}
+# pg2 = the primary, reached over SSH
+pg2-host={{ pg_primary_addr }}
+pg2-host-user={{ pg_os_user }}
+pg2-path={{ pg_data_dir }}
+pg2-port={{ pg_port }}
+pg2-socket-path={{ pg_socket_dir }}
+{% else %}
+pg1-path={{ pg_data_dir }}
+pg1-port={{ pg_port }}
+pg1-socket-path={{ pg_socket_dir }}
+{% endif %}
+{% if inventory_hostname == pgbackrest_backup_host and pgbackrest_repo_type == 'posix' %}
+{% for h in standalone_hosts %}
+
+# Standalone server {{ h }}: backed up from this host over SSH.
+[{{ hostvars[h]['pgbackrest_stanza'] }}]
+backup-standby=n
+pg1-host={{ hostvars[h]['ansible_host'] | default(h) }}
+pg1-host-user={{ pg_os_user }}
+pg1-path={{ hostvars[h]['pg_data_dir'] }}
+pg1-port={{ hostvars[h]['pg_port'] }}
+pg1-socket-path={{ hostvars[h]['pg_socket_dir'] }}
+{% endfor %}
+{% endif %}

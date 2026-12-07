@@ -1,0 +1,24 @@
+---
+# Two-node cluster (primary + standby) plus two standalone servers.
+# Use names that resolve in DNS (or set ansible_host to an IP).
+all:
+  vars:
+    ansible_user: ansible          # SSH user with sudo rights on the RHEL 9 hosts
+    ansible_become: true
+  children:
+    postgres:
+      children:
+        pg_primary:                # exactly ONE host
+          hosts:
+            pgdb01.example.com:
+              ansible_host: 10.0.0.11
+        pg_standby:                # one host: it also holds the pgBackRest repo and runs backups
+          hosts:
+            pgdb02.example.com:
+              ansible_host: 10.0.0.12
+        pg_standalone:             # any number of single servers, no replication
+          hosts:
+            pgdb03.example.com:
+              ansible_host: 10.0.0.13
+            pgdb04.example.com:
+              ansible_host: 10.0.0.14

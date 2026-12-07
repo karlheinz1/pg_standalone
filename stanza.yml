@@ -1,0 +1,35 @@
+---
+# =============================================================================
+# pgbackrest/stanza.yml - runs on every host that executes pgBackRest backups:
+#   * the BACKUP HOST (standby): the cluster stanza, plus one stanza per
+#     standalone server when the repository is posix (it pulls their backups)
+#   * a STANDALONE server: only its own stanza, and only when the repository is
+#     S3 (no repo host exists, so each server backs itself up)
+# Needs: databases running and archiving, SSH trust in place.
+# =============================================================================
+
+- name: Work out which stanzas this host manages
+  ansible.builtin.set_fact:
+    pgbackrest_stanzas_here: >-
+      {{ [pgbackrest_stanza]
+         + ((groups.get('pg_standalone', []) | map('extract', hostvars, 'pgbackrest_stanza') | list)
+            if (inventory_hostname == pgbackrest_backup_host and pgbackrest_repo_type == 'posix') else []) }}
+
+- name: Install and start cron (schedules the backups)
+  ansible.builtin.dnf:
+    name: cronie
+    state: present
+
+- name: Enable crond
+  ansible.builtin.systemd:
+    name: crond
+    state: started
+    enabled: true
+
+# stz_idx staggers the schedule so the stanzas do not all start at the same minute.
+- name: Create, check, back up and schedule each stanza
+  ansible.builtin.include_tasks: stanza_one.yml
+  loop: "{{ pgbackrest_stanzas_here }}"
+  loop_control:
+    loop_var: stz
+    index_var: stz_idx

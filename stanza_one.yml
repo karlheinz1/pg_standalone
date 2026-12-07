@@ -1,0 +1,60 @@
+---
+# =============================================================================
+# pgbackrest/stanza_one.yml - one stanza: create, check, first backup, cron
+# Input: stz (stanza name), stz_idx (0 for the first, used to stagger the cron times)
+# =============================================================================
+
+# Creates the stanza (repository layout, encryption header) and records the
+# database system-id/version. Safe to repeat: an identical stanza is a no-op.
+- name: "[{{ stz }}] Create the pgBackRest stanza"
+  ansible.builtin.command: "pgbackrest --stanza={{ stz }} stanza-create"
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+# check = forces a WAL switch and verifies it arrives in the archive, and
+# validates the configuration (and SSH) on every host involved. This is the
+# best single test that archiving and the backup path are wired correctly.
+- name: "[{{ stz }}] Verify configuration and WAL archiving end to end"
+  ansible.builtin.command: "pgbackrest --stanza={{ stz }} check"
+  become_user: "{{ pg_os_user }}"
+  changed_when: false
+
+- name: "[{{ stz }}] Read existing backups"
+  ansible.builtin.command: "pgbackrest --stanza={{ stz }} info --output=json"
+  become_user: "{{ pg_os_user }}"
+  register: pgbackrest_info_raw
+  changed_when: false
+
+- name: "[{{ stz }}] Parse backup inventory"
+  ansible.builtin.set_fact:
+    pgbackrest_info_json: "{{ pgbackrest_info_raw.stdout | from_json }}"
+
+# The cluster stanza is backed up from the standby (backup-standby in the config);
+# standalone stanzas are backed up from their own server (nothing else exists).
+- name: "[{{ stz }}] Take the first full backup (only if the repository has none)"
+  ansible.builtin.command: "pgbackrest --stanza={{ stz }} --type=full backup"
+  become_user: "{{ pg_os_user }}"
+  async: "{{ pgbackrest_initial_backup_timeout }}"
+  poll: 30
+  when:
+    - pgbackrest_initial_backup | bool
+    - (pgbackrest_info_json | length == 0) or (pgbackrest_info_json[0].backup | length == 0)
+
+# Start time = base time + stz_idx * stagger, wrapped inside the day.
+- name: "[{{ stz }}] Schedule the weekly full backup"
+  ansible.builtin.cron:
+    name: "pgbackrest full backup ({{ stz }})"
+    user: "{{ pg_os_user }}"
+    weekday: "{{ pgbackrest_schedule.full.weekday }}"
+    hour: "{{ (((pgbackrest_schedule.full.hour | int) * 60 + (pgbackrest_schedule.full.minute | int) + stz_idx * (pgbackrest_stagger_minutes | int)) // 60) % 24 }}"
+    minute: "{{ (((pgbackrest_schedule.full.hour | int) * 60 + (pgbackrest_schedule.full.minute | int) + stz_idx * (pgbackrest_stagger_minutes | int)) % 60) }}"
+    job: "pgbackrest --stanza={{ stz }} --type=full backup"
+
+- name: "[{{ stz }}] Schedule the daily differential backup"
+  ansible.builtin.cron:
+    name: "pgbackrest diff backup ({{ stz }})"
+    user: "{{ pg_os_user }}"
+    weekday: "{{ pgbackrest_schedule.diff.weekday }}"
+    hour: "{{ (((pgbackrest_schedule.diff.hour | int) * 60 + (pgbackrest_schedule.diff.minute | int) + stz_idx * (pgbackrest_stagger_minutes | int)) // 60) % 24 }}"
+    minute: "{{ (((pgbackrest_schedule.diff.hour | int) * 60 + (pgbackrest_schedule.diff.minute | int) + stz_idx * (pgbackrest_stagger_minutes | int)) % 60) }}"
+    job: "pgbackrest --stanza={{ stz }} --type=diff backup"
